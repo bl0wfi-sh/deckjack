@@ -207,6 +207,143 @@ pub fn route(s: &Setup, intfs: &[Interface], controller_index: usize) -> Action 
     }
 }
 
+/// Descriptor blob for one vendor-specific interface with a single bulk OUT
+/// endpoint (ep1), at full, high and super speed.
+pub fn bulk_out_descriptors() -> Vec<u8> {
+    let iface = [9u8, 4, 0, 0, 1, 0xff, 0, 0, 0];
+    let ep = |mp: u16| {
+        let m = mp.to_le_bytes();
+        [7u8, 5, 0x01, 2, m[0], m[1], 0]
+    };
+    let mut fs = iface.to_vec();
+    fs.extend_from_slice(&ep(64));
+    let mut hs = iface.to_vec();
+    hs.extend_from_slice(&ep(512));
+    let mut ss = iface.to_vec();
+    ss.extend_from_slice(&ep(1024));
+    // Companion: bursts of up to 16 packets, which is what makes USB 3 fast.
+    ss.extend_from_slice(&[6, 0x30, 15, 0, 0, 0]);
+    let body_len = 24 + fs.len() + hs.len() + ss.len();
+    let mut out = Vec::with_capacity(body_len);
+    out.extend_from_slice(&DESCRIPTORS_MAGIC_V2.to_le_bytes());
+    out.extend_from_slice(&(body_len as u32).to_le_bytes());
+    out.extend_from_slice(&(HAS_FS_DESC | HAS_HS_DESC | HAS_SS_DESC).to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&fs);
+    out.extend_from_slice(&hs);
+    out.extend_from_slice(&ss);
+    out
+}
+
+/// ep0 of a FunctionFS function, with the request-answering primitives.
+pub struct Ep0 {
+    pub file: std::fs::File,
+}
+
+impl Ep0 {
+    /// Answer an IN request (data stage), truncated to wLength.
+    pub fn reply(&mut self, s: &Setup, data: &[u8]) {
+        use std::io::Write;
+        let n = data.len().min(s.length as usize);
+        if let Err(e) = self.file.write(&data[..n]) {
+            crate::log!("ep0 reply: {e}");
+        }
+    }
+
+    /// Accept an OUT request: read its data stage (or acknowledge a
+    /// zero-length one) and return the data.
+    pub fn read_data(&mut self, s: &Setup) -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = vec![0u8; s.length as usize];
+        match self.file.read(&mut buf) {
+            Ok(n) => buf.truncate(n),
+            Err(e) => {
+                crate::log!("ep0 data: {e}");
+                buf.clear();
+            }
+        }
+        buf
+    }
+
+    /// FunctionFS stalls a request when we do I/O in the wrong direction.
+    pub fn stall(&mut self, s: &Setup) {
+        use std::io::{Read, Write};
+        let _ = if s.is_in() {
+            self.file.read(&mut []).map(|_| ())
+        } else {
+            self.file.write(&[]).map(|_| ())
+        };
+    }
+}
+
+pub enum Event {
+    Setup(Setup),
+    /// The PC configured the device (ENABLE) or let go of it (DISABLE,
+    /// UNBIND).
+    Enabled(bool),
+    Other(EventType),
+}
+
+/// Serve ep0 until `stop`: read events and hand them to `on`.
+pub fn serve_ep0(
+    mut ep0: Ep0,
+    stop: &std::sync::atomic::AtomicBool,
+    mut on: impl FnMut(&mut Ep0, Event),
+) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::Ordering;
+    let fd = ep0.file.as_raw_fd();
+    let mut buf = [0u8; EVENT_SIZE * 8];
+    while !stop.load(Ordering::Relaxed) {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 100) } <= 0 || p.revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let n = match ep0.file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                crate::log!("ep0 read: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        };
+        for ev in buf[..n].chunks_exact(EVENT_SIZE) {
+            let e = match EventType::from(ev[8]) {
+                EventType::Setup => Event::Setup(Setup::parse(&ev[..8])),
+                EventType::Enable => Event::Enabled(true),
+                EventType::Disable | EventType::Unbind => Event::Enabled(false),
+                other => Event::Other(other),
+            };
+            on(&mut ep0, e);
+        }
+    }
+}
+
+/// Open ep0 and write the descriptors and (empty) strings. Every FunctionFS
+/// function must get this far before the gadget can bind.
+pub fn open_function(dir: &std::path::Path, descriptors: &[u8]) -> std::io::Result<Ep0> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("ep0"))?;
+    file.write_all(descriptors).inspect_err(|_| {
+        let hex: String = descriptors.iter().map(|b| format!("{b:02x}")).collect();
+        crate::log!("rejected descriptor blob for {}: {hex}", dir.display());
+    })?;
+    file.write_all(&strings())?;
+    Ok(Ep0 { file })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +405,19 @@ mod tests {
         );
         assert_eq!(route(&s(0x21, SET_IDLE, 0, 1, 0), &i, 2), Action::Ack);
         assert_eq!(route(&s(0x81, 6, 0x2200, 7, 255), &i, 2), Action::Stall);
+    }
+
+    #[test]
+    fn bulk_blob_is_consistent() {
+        let b = bulk_out_descriptors();
+        let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        assert_eq!(len, b.len());
+        let (mut p, mut count) = (24, 0);
+        while p < b.len() {
+            assert!(b[p] > 0);
+            p += b[p] as usize;
+            count += 1;
+        }
+        assert_eq!((p, count), (b.len(), 7));
     }
 }

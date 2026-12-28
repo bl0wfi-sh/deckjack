@@ -5,14 +5,19 @@ mod clone;
 mod deck;
 mod ffs;
 mod gadget;
+mod gud;
 mod helper;
 mod input;
 mod install;
 mod logging;
+mod menu;
+mod pcsetup;
 mod report;
 mod run;
+mod screen;
 mod service;
 mod steam;
+mod touch;
 mod ui;
 mod vdf;
 
@@ -25,9 +30,13 @@ deckjack - use your Steam Deck as a USB controller for another computer
 USAGE:
     deckjack install [--no-steam]   Install (Desktop Mode, asks for sudo once)
     deckjack uninstall              Remove everything install added
-    deckjack run [OPTIONS]          Start the bridge (what the Steam entries run)
+    deckjack run [OPTIONS]          Start (what the Steam entry runs). With no
+                                    options, shows the menu; with any, starts
+                                    right away
     deckjack doctor                 Check BIOS mode, install and input devices
     deckjack preview <out.png>      Render the status screen to a PNG
+    deckjack pc-setup [--remove]    On a Linux PC, as root: let its display driver
+                                    use the Deck's screen in clone mode
     deckjack version
 
 RUN OPTIONS:
@@ -36,6 +45,9 @@ RUN OPTIONS:
                         gyro, back buttons, haptics, full Steam Input on the PC
     --mode generic      PC sees a plain gamepad fed by Steam Input on the Deck
     --device <path>     Generic mode: read this /dev/input/eventN
+    --screen            Also give the PC a second monitor (the Deck's screen)
+                        and a touchscreen. Linux PCs; see `pc-setup`
+    --usb3              Allow USB 3 speeds: smoother screen, needs a good cable
 
 Exit while running: hold VIEW + MENU for 2 seconds, or quit from the Steam menu.
 ";
@@ -91,11 +103,17 @@ fn main() {
                 headless: false,
                 device: None,
                 mode: gadget::Mode::Clone,
+                screen: false,
+                usb3: false,
+                menu: true,
             };
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--headless" => opts.headless = true,
+                    "--screen" => opts.screen = true,
+                    "--usb3" => opts.usb3 = true,
+                    "--menu" => {}
                     "--device" => opts.device = it.next().map(PathBuf::from),
                     "--mode" => match it.next().and_then(|m| gadget::Mode::parse(m)) {
                         Some(m) => opts.mode = m,
@@ -110,11 +128,15 @@ fn main() {
                     }
                 }
             }
+            // Any option means "start right away"; plain `run` (what the
+            // Steam entry launches) shows the menu.
+            opts.menu = rest.iter().all(|a| a == "--menu");
             run::run(opts)
         }
         Some("install") => install::install(rest.iter().any(|a| a == "--no-steam")),
         Some("uninstall") => install::uninstall(),
         Some("doctor") => install::doctor(),
+        Some("pc-setup") => pcsetup::pc_setup(rest.iter().any(|a| a == "--remove")),
         Some("helper") => helper(rest),
         Some("preview") => preview(rest),
         Some("version" | "--version" | "-V") => {
@@ -138,7 +160,7 @@ fn main() {
 fn preview(args: &[String]) -> i32 {
     use report::btn;
     let Some(out) = args.first() else {
-        eprintln!("usage: deckjack preview <out.png> [clone|generic|problem]");
+        eprintln!("usage: deckjack preview <out.png> [clone|generic|screen|problem|menu]");
         return 2;
     };
     let mut st = ui::UiState {
@@ -174,8 +196,19 @@ fn preview(args: &[String]) -> i32 {
             });
         }
     }
+    if args.get(1).is_some_and(|a| a == "screen") {
+        st.screen =
+            Some("Screen: the PC sees the monitor; enable it in its display settings".into());
+    }
     if args.get(1).is_some_and(|a| a == "problem") {
         st.phase = ui::Phase::Problem("Turn on USB device mode".into(), helper::BIOS_HELP.into());
+    }
+    if args.get(1).is_some_and(|a| a == "menu") {
+        st = ui::UiState {
+            phase: ui::Phase::Menu,
+            menu: Some(menu::MenuView::new(menu::Settings::default())),
+            ..Default::default()
+        };
     }
     let mut c = canvas::Canvas::new(1280, 800);
     ui::draw(&mut c, &st);

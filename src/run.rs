@@ -11,27 +11,58 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::gadget::{self, Mode};
+use crate::gadget::{self, Mode, UpOpts};
 use crate::helper::{self, Problem, problem};
 use crate::input::{self, Source};
 use crate::report::{GamepadState, btn};
+use crate::screen::{self, Link};
 use crate::ui::{self, Phase, Shared, UiState};
 
 pub struct RunOpts {
     pub headless: bool,
     pub device: Option<PathBuf>,
     pub mode: Mode,
+    /// Second screen: the PC gets a monitor and a touchscreen too.
+    pub screen: bool,
+    pub usb3: bool,
+    /// Show the start menu (no mode options on the command line).
+    pub menu: bool,
+}
+
+impl RunOpts {
+    pub fn up_opts(&self) -> UpOpts {
+        UpOpts {
+            screen: self.screen,
+            usb3: self.usb3,
+        }
+    }
 }
 
 pub const EXIT_HOLD: Duration = Duration::from_secs(2);
 
-/// Runs teardown however `run` exits (return, error, or panic unwind).
-struct Teardown;
+/// Runs teardown however `run` exits (return, error, or panic unwind),
+/// unless disarmed for an orderly shutdown.
+struct Teardown(bool);
 impl Drop for Teardown {
     fn drop(&mut self) {
-        helper::down();
-        crate::log!("teardown complete");
+        if self.0 {
+            helper::down();
+            crate::log!("teardown complete");
+        }
     }
+}
+
+/// Orderly shutdown with a screen session: its threads may be blocked in
+/// USB transfers that only the unbind releases.
+pub fn stop_screen(session: Option<screen::Session>) {
+    let Some(s) = session else {
+        helper::down();
+        return;
+    };
+    s.stop();
+    let pending = helper::down_async();
+    s.join();
+    pending.wait();
 }
 
 fn find_source(device: &Option<PathBuf>) -> Option<Source> {
@@ -117,16 +148,27 @@ pub fn run(opts: RunOpts) -> i32 {
         let _ = signal_hook::flag::register(sig, quit.clone());
     }
     let shared: Shared = Arc::new(Mutex::new(UiState::default()));
+    let slot: ui::LinkSlot = Arc::new(Mutex::new(None));
     let ui_thread = if opts.headless {
         None
     } else {
-        ui::spawn(shared.clone(), quit.clone())
+        ui::spawn(shared.clone(), quit.clone(), slot.clone())
     };
 
-    set(&shared, |s| s.mode = opts.mode);
-    let code = match opts.mode {
-        Mode::Generic => bridge(&opts, &shared, &quit),
-        Mode::Clone => crate::clone::bridge(&shared, &quit),
+    let mut opts = opts;
+    let code = if !opts.menu {
+        session(&opts, &shared, &quit, &slot)
+    } else {
+        // Menu -> session -> menu, until Quit or Steam closes us.
+        let mut code = 0;
+        while let Some(s) = crate::menu::run_menu(&shared, &quit) {
+            (opts.mode, opts.screen, opts.usb3) = (s.mode, s.screen, s.usb3);
+            code = session(&opts, &shared, &quit, &slot);
+            if quit.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        code
     };
 
     quit.store(true, Ordering::Relaxed);
@@ -137,7 +179,33 @@ pub fn run(opts: RunOpts) -> i32 {
     code
 }
 
-fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool) -> i32 {
+/// One run with fixed settings, until the exit combo, a problem the user
+/// dismisses, or quit.
+fn session(opts: &RunOpts, shared: &Shared, quit: &AtomicBool, slot: &ui::LinkSlot) -> i32 {
+    crate::log!(
+        "session: {:?}{}{}",
+        opts.mode,
+        if opts.screen { " + screen" } else { "" },
+        if opts.usb3 { " (USB 3 allowed)" } else { "" }
+    );
+    let link = opts.screen.then(|| Link::new(opts.usb3));
+    *slot.lock().unwrap() = link.clone();
+    set(shared, |s| {
+        *s = UiState {
+            mode: opts.mode,
+            from_menu: opts.menu,
+            ..UiState::default()
+        }
+    });
+    let code = match opts.mode {
+        Mode::Generic => bridge(opts, shared, quit, link),
+        Mode::Clone => crate::clone::bridge(shared, quit, opts.up_opts(), link),
+    };
+    *slot.lock().unwrap() = None;
+    code
+}
+
+fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool, link: Option<Arc<Link>>) -> i32 {
     // 1. Find the controller (Steam may still be creating its virtual pad).
     let mut src = None;
     let started = Instant::now();
@@ -170,21 +238,54 @@ fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool) -> i32 {
     let Some(src) = src else { return 0 };
     set(shared, |s| s.source = Some(source_label(&src)));
 
-    // 2. Gadget up.
-    let (hidg_path, udc) = match helper::up(Mode::Generic) {
-        Ok(helper::Up {
-            hidg: Some(h),
-            udc: Some(u),
-            ..
-        }) => (h, u),
-        Ok(_) => unreachable!("helper::up checks generic results"),
+    // 2. Gadget up. With a second screen the FunctionFS functions need
+    // their descriptors before the gadget can bind.
+    let mut src = Some(src);
+    let up = match helper::up(Mode::Generic, opts.up_opts()) {
+        Ok(up) => up,
         Err(p) => {
-            let mut s = Some(src);
-            wait_on_problem(shared, quit, || b_from(&mut s), p);
+            wait_on_problem(shared, quit, || b_from(&mut src), p);
             return 1;
         }
     };
-    let _teardown = Teardown;
+    let mut teardown = Teardown(true);
+    let prepared = match (&up.touch, &up.gud) {
+        (Some(t), Some(g)) => match screen::prepare(t, g) {
+            Ok(p) => Some(p),
+            Err(p) => {
+                wait_on_problem(shared, quit, || b_from(&mut src), p);
+                return 1;
+            }
+        },
+        _ => None,
+    };
+    let bound = match (up.hidg, up.udc) {
+        (Some(h), Some(u)) => Ok((h, u)),
+        _ => helper::bind().and_then(|b| match b.hidg {
+            Some(h) => Ok((h, b.udc)),
+            None => Err(problem(
+                "USB setup failed",
+                "bind reported no gamepad device",
+            )),
+        }),
+    };
+    let (hidg_path, udc) = match bound {
+        Ok(v) => v,
+        Err(p) => {
+            wait_on_problem(shared, quit, || b_from(&mut src), p);
+            return 1;
+        }
+    };
+    let session = match (prepared, link) {
+        (Some(p), Some(link)) => match screen::start(p, link) {
+            Ok(s) => Some(s),
+            Err(p) => {
+                wait_on_problem(shared, quit, || b_from(&mut src), p);
+                return 1;
+            }
+        },
+        _ => None,
+    };
     crate::log!("gadget up: {} on {udc}", hidg_path.display());
     let mut hidg = match OpenOptions::new()
         .write(true)
@@ -193,11 +294,10 @@ fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool) -> i32 {
     {
         Ok(f) => f,
         Err(e) => {
-            let mut s = Some(src);
             wait_on_problem(
                 shared,
                 quit,
-                || b_from(&mut s),
+                || b_from(&mut src),
                 problem("Can't open gadget", &e.to_string()),
             );
             return 1;
@@ -205,8 +305,7 @@ fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool) -> i32 {
     };
 
     // 3. Forward.
-    let mut src_opt = Some(src);
-    forward(&mut src_opt, &mut hidg, &udc, opts, shared, quit);
+    forward(&mut src, &mut hidg, &udc, opts, shared, quit);
 
     // 4. Leave the PC with a neutral controller before unplugging it.
     set(shared, |s| s.phase = Phase::Stopping);
@@ -218,6 +317,10 @@ fn bridge(opts: &RunOpts, shared: &Shared, quit: &AtomicBool) -> i32 {
         }
     }
     sleep(Duration::from_millis(30));
+    drop(hidg);
+    teardown.0 = false;
+    stop_screen(session);
+    crate::log!("teardown complete");
     0
 }
 

@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
-use crate::gadget::{self, Mode};
+use crate::gadget::{self, Mode, UpOpts};
 
 pub const SOCKET: &str = "/run/deckjack-helper.sock";
 pub const SOCKET_UNIT: &str = "/etc/systemd/system/deckjack-helper.socket";
@@ -91,18 +91,26 @@ fn code_for(e: &io::Error) -> i32 {
 pub fn run_command(words: &[&str], uid: u32, gid: u32) -> i32 {
     match words {
         ["ping"] => 0,
-        ["up", mode] => {
+        ["up", mode, opts @ ..] => {
             let Some(mode) = Mode::parse(mode) else {
                 eprintln!("unknown mode {mode}");
                 return 2;
             };
-            match gadget::up(mode, uid, gid) {
+            let Some(opts) = UpOpts::parse(opts) else {
+                eprintln!("unknown option");
+                return 2;
+            };
+            match gadget::up(mode, opts, uid, gid) {
                 Ok(r) => {
-                    if let Some(h) = r.hidg {
-                        println!("HIDG={}", h.display());
-                    }
-                    if let Some(f) = r.ffs {
-                        println!("FFS={}", f.display());
+                    for (k, v) in [
+                        ("HIDG", r.hidg),
+                        ("FFS", r.ffs),
+                        ("TOUCH", r.touch),
+                        ("GUD", r.gud),
+                    ] {
+                        if let Some(p) = v {
+                            println!("{k}={}", p.display());
+                        }
                     }
                     if let Some(u) = r.udc {
                         println!("UDC={u}");
@@ -116,9 +124,12 @@ pub fn run_command(words: &[&str], uid: u32, gid: u32) -> i32 {
                 }
             }
         }
-        ["bind"] => match gadget::bind() {
-            Ok(u) => {
-                println!("UDC={u}");
+        ["bind"] => match gadget::bind(uid, gid) {
+            Ok(b) => {
+                println!("UDC={}", b.udc);
+                if let Some(h) = b.hidg {
+                    println!("HIDG={}", h.display());
+                }
                 0
             }
             Err(e) => {

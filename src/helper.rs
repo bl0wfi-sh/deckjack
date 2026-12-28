@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::gadget::{self, Mode};
+use crate::gadget::{self, Mode, UpOpts};
 use crate::service;
 
 pub struct Problem {
@@ -64,7 +64,7 @@ fn exchange(cmd: &str) -> io::Result<Reply> {
         if let Some(c) = line.strip_prefix("EXIT ") {
             code = c.trim().parse().ok();
         } else if let Some((k, v)) = line.split_once('=')
-            && matches!(k, "HIDG" | "FFS" | "UDC")
+            && matches!(k, "HIDG" | "FFS" | "TOUCH" | "GUD" | "UDC")
         {
             kv.push((k.to_string(), v.trim().to_string()));
         } else if !line.is_empty() {
@@ -133,36 +133,48 @@ fn field(kv: &[(String, String)], k: &str) -> Option<String> {
 pub struct Up {
     pub hidg: Option<PathBuf>,
     pub ffs: Option<PathBuf>,
+    pub touch: Option<PathBuf>,
+    pub gud: Option<PathBuf>,
     pub udc: Option<String>,
 }
 
-pub fn up(mode: Mode) -> Result<Up, Problem> {
-    if is_root() {
-        return gadget::up(mode, 0, 0)
+pub fn up(mode: Mode, opts: UpOpts) -> Result<Up, Problem> {
+    let up = if is_root() {
+        gadget::up(mode, opts, 0, 0)
             .map(|r| Up {
                 hidg: r.hidg,
                 ffs: r.ffs,
+                touch: r.touch,
+                gud: r.gud,
                 udc: r.udc,
             })
             .map_err(|e| {
                 gadget::down();
                 io_problem(&e)
-            });
-    }
-    let kv = call(if mode == Mode::Clone {
-        "up clone"
+            })?
     } else {
-        "up generic"
-    })?;
-    let up = Up {
-        hidg: field(&kv, "HIDG").map(PathBuf::from),
-        ffs: field(&kv, "FFS").map(PathBuf::from),
-        udc: field(&kv, "UDC"),
+        let mode_word = if mode == Mode::Clone {
+            "clone"
+        } else {
+            "generic"
+        };
+        let mut cmd = vec!["up", mode_word];
+        cmd.extend(opts.words());
+        let kv = call(&cmd.join(" "))?;
+        let path = |k| field(&kv, k).map(PathBuf::from);
+        Up {
+            hidg: path("HIDG"),
+            ffs: path("FFS"),
+            touch: path("TOUCH"),
+            gud: path("GUD"),
+            udc: field(&kv, "UDC"),
+        }
     };
     let complete = match mode {
-        Mode::Generic => up.hidg.is_some() && up.udc.is_some(),
+        Mode::Generic if !opts.screen => up.hidg.is_some() && up.udc.is_some(),
+        Mode::Generic => true,
         Mode::Clone => up.ffs.is_some(),
-    };
+    } && (!opts.screen || (up.touch.is_some() && up.gud.is_some()));
     if !complete {
         return Err(problem(
             "USB setup failed",
@@ -172,11 +184,27 @@ pub fn up(mode: Mode) -> Result<Up, Problem> {
     Ok(up)
 }
 
-pub fn bind() -> Result<String, Problem> {
+pub struct Bound {
+    pub udc: String,
+    pub hidg: Option<PathBuf>,
+}
+
+pub fn bind() -> Result<Bound, Problem> {
     if is_root() {
-        return gadget::bind().map_err(|e| io_problem(&e));
+        return gadget::bind(0, 0)
+            .map(|b| Bound {
+                udc: b.udc,
+                hidg: b.hidg,
+            })
+            .map_err(|e| io_problem(&e));
     }
-    field(&call("bind")?, "UDC").ok_or_else(|| problem("USB setup failed", "bind reported no UDC"))
+    let kv = call("bind")?;
+    let udc =
+        field(&kv, "UDC").ok_or_else(|| problem("USB setup failed", "bind reported no UDC"))?;
+    Ok(Bound {
+        udc,
+        hidg: field(&kv, "HIDG").map(PathBuf::from),
+    })
 }
 
 pub fn down() {

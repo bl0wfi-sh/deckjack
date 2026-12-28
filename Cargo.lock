@@ -65,12 +65,13 @@ dependencies = [
 
 [[package]]
 name = "deckjack"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "evdev",
  "font8x8",
  "libc",
+ "lz4_flex",
  "png",
  "signal-hook",
  "x11rb",
@@ -158,6 +159,12 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "memoffset"

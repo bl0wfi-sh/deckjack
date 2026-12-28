@@ -12,11 +12,23 @@ use std::time::{Duration, Instant};
 use crate::canvas::{Canvas, color, lerp};
 use crate::vdf::{self, Node};
 
-/// Library entries: (name, launch options, artwork subtitle).
-pub const ENTRIES: [(&str, &str, &str); 2] = [
-    ("DeckJack", "run --mode clone", ""),
-    ("DeckJack Generic", "run --mode generic", "GENERIC"),
-];
+/// Library entries: (name, launch options, artwork subtitle). One entry;
+/// the choices live in its start menu.
+pub const ENTRIES: [(&str, &str, &str); 1] = [("DeckJack", "run", "")];
+
+/// Entries older versions added, removed on install and uninstall.
+const LEGACY: [&str; 2] = ["DeckJack Generic", "DeckJack Screen"];
+
+fn all_names() -> impl Iterator<Item = &'static str> {
+    ENTRIES.iter().map(|e| e.0).chain(LEGACY)
+}
+
+fn remove_art(config_dir: &Path, exe_quoted: &str, name: &str) {
+    let id = shortcut_id(exe_quoted, name);
+    for suffix in ["p.png", ".png", "_hero.png", "_icon.png", "_logo.png"] {
+        let _ = fs::remove_file(config_dir.join("grid").join(format!("{id}{suffix}")));
+    }
+}
 
 fn steam_root() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
@@ -82,7 +94,7 @@ fn is_ours(entry: &Node, exe_quoted: &str) -> bool {
         .get("AppName")
         .and_then(|n| n.str())
         .unwrap_or_default();
-    exe == exe_quoted.as_bytes() || ENTRIES.iter().any(|(n, _, _)| name == n.as_bytes())
+    exe == exe_quoted.as_bytes() || all_names().any(|n| name == n.as_bytes())
 }
 
 fn load(path: &Path) -> io::Result<(Vec<u8>, Node)> {
@@ -139,6 +151,9 @@ pub fn add_shortcuts(config_dir: &Path, exe: &Path) -> io::Result<Vec<(&'static 
     let path = config_dir.join("shortcuts.vdf");
     let (key, root) = load(&path)?;
     let mut items = without_ours(&root, &exe_quoted);
+    for name in LEGACY {
+        remove_art(config_dir, &exe_quoted, name);
+    }
     let mut added = Vec::new();
     for (name, launch, subtitle) in ENTRIES {
         let id = shortcut_id(&exe_quoted, name);
@@ -173,11 +188,8 @@ pub fn add_shortcuts(config_dir: &Path, exe: &Path) -> io::Result<Vec<(&'static 
 /// Remove every deckjack entry and its artwork. Returns how many were removed.
 pub fn remove_shortcuts(config_dir: &Path, exe: &Path) -> io::Result<usize> {
     let exe_quoted = format!("\"{}\"", exe.display());
-    for (name, _, _) in ENTRIES {
-        let id = shortcut_id(&exe_quoted, name);
-        for suffix in ["p.png", ".png", "_hero.png", "_icon.png", "_logo.png"] {
-            let _ = fs::remove_file(config_dir.join("grid").join(format!("{id}{suffix}")));
-        }
+    for name in all_names() {
+        remove_art(config_dir, &exe_quoted, name);
     }
     let path = config_dir.join("shortcuts.vdf");
     if !path.exists() {
@@ -275,7 +287,16 @@ mod tests {
             s("Exe", "\"/usr/bin/other\""),
             i("appid", 42),
         ]);
-        let root = Node::Map(vec![(b"0".to_vec(), other.clone())]);
+        // An entry from an older version (different launch options).
+        let legacy = Node::Map(vec![
+            s("AppName", "DeckJack Generic"),
+            s("Exe", "\"/home/.deckjack/bin/deckjack\""),
+            s("LaunchOptions", "run --mode generic"),
+        ]);
+        let root = Node::Map(vec![
+            (b"0".to_vec(), other.clone()),
+            (b"1".to_vec(), legacy),
+        ]);
         fs::write(
             dir.join("shortcuts.vdf"),
             vdf::serialize(b"shortcuts", &root),
@@ -286,17 +307,21 @@ mod tests {
         let a1 = add_shortcuts(&dir, exe).unwrap();
         let a2 = add_shortcuts(&dir, exe).unwrap();
         assert_eq!(a1, a2);
-        assert_eq!(a1.len(), 2);
+        assert_eq!(a1.len(), ENTRIES.len());
         let id1 = a1[0].1;
         let (_, n) = vdf::parse(&fs::read(dir.join("shortcuts.vdf")).unwrap()).unwrap();
         let m = n.map().unwrap();
-        assert_eq!(m.len(), 3, "re-install must not duplicate entries");
+        assert_eq!(
+            m.len(),
+            1 + ENTRIES.len(),
+            "re-install must not duplicate entries"
+        );
         assert_eq!(m[0].1, other);
         assert_eq!(m[1].0, b"1");
         assert_eq!(m[1].1.get("appid"), Some(&Node::Int(id1 as i32)));
         assert!(dir.join(format!("grid/{id1}p.png")).exists());
 
-        assert_eq!(remove_shortcuts(&dir, exe).unwrap(), 2);
+        assert_eq!(remove_shortcuts(&dir, exe).unwrap(), ENTRIES.len());
         let (_, n) = vdf::parse(&fs::read(dir.join("shortcuts.vdf")).unwrap()).unwrap();
         assert_eq!(n.map().unwrap(), &vec![(b"0".to_vec(), other)]);
         assert!(!dir.join(format!("grid/{id1}p.png")).exists());
@@ -313,6 +338,5 @@ mod art_preview {
         let dir = std::path::PathBuf::from(std::env::var("DECKJACK_ART_DIR").unwrap());
         std::fs::create_dir_all(&dir).unwrap();
         super::write_art(&dir, 1, "").unwrap();
-        super::write_art(&dir, 2, "GENERIC").unwrap();
     }
 }

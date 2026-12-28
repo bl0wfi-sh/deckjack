@@ -24,6 +24,7 @@ use crate::gadget::{self, Mode};
 use crate::helper::{self, problem};
 use crate::report::btn;
 use crate::run::{EXIT_HOLD, set, wait_on_problem};
+use crate::screen;
 use crate::ui::{Phase, Shared};
 
 type Report = [u8; REPORT_LEN];
@@ -309,7 +310,12 @@ impl Drop for Guard {
     }
 }
 
-pub fn bridge(shared: &Shared, quit: &AtomicBool) -> i32 {
+pub fn bridge(
+    shared: &Shared,
+    quit: &AtomicBool,
+    opts: gadget::UpOpts,
+    link: Option<Arc<screen::Link>>,
+) -> i32 {
     // 1. The real controller.
     let Some(deck) = deck::find() else {
         wait_on_problem(
@@ -319,7 +325,7 @@ pub fn bridge(shared: &Shared, quit: &AtomicBool) -> i32 {
             problem(
                 "Steam Deck controller not found",
                 "Clone mode copies the Deck's built-in controller, which wasn't found on the USB bus.\n\
-                 Use \"DeckJack Generic\" instead, or run `deckjack doctor` in Desktop Mode.",
+                 Choose Generic in the menu instead, or run `deckjack doctor` in Desktop Mode.",
             ),
         );
         return 2;
@@ -371,20 +377,42 @@ pub fn bridge(shared: &Shared, quit: &AtomicBool) -> i32 {
 
     // 2. Gadget, FunctionFS descriptors, bind.
     let mut probe = Some(hidraw.try_clone().expect("dup hidraw"));
-    let ffs_dir = match helper::up(Mode::Clone) {
-        Ok(up) => up.ffs.expect("checked by helper::up"),
+    let up = match helper::up(Mode::Clone, opts) {
+        Ok(up) => up,
         Err(p) => {
             wait_on_problem(shared, quit, || b_from_hidraw(&mut probe), p);
             return 1;
         }
     };
+    let ffs_dir = up.ffs.expect("checked by helper::up");
     let mut guard = Guard(true);
+    // Second screen: its functions need descriptors before the bind below.
+    let prepared = match (&up.touch, &up.gud) {
+        (Some(t), Some(g)) => match screen::prepare(t, g) {
+            Ok(p) => Some(p),
+            Err(p) => {
+                wait_on_problem(shared, quit, || b_from_hidraw(&mut probe), p);
+                return 1;
+            }
+        },
+        _ => None,
+    };
     let (ep0, udc, ep) = match setup_function(&deck, ctrl_idx, &ffs_dir) {
         Ok(v) => v,
         Err(p) => {
             wait_on_problem(shared, quit, || b_from_hidraw(&mut probe), p);
             return 1;
         }
+    };
+    let session = match (prepared, link) {
+        (Some(p), Some(link)) => match screen::start(p, link) {
+            Ok(s) => Some(s),
+            Err(p) => {
+                wait_on_problem(shared, quit, || b_from_hidraw(&mut probe), p);
+                return 1;
+            }
+        },
+        _ => None,
     };
     drop(probe);
     crate::log!("clone up on {udc}");
@@ -429,9 +457,15 @@ pub fn bridge(shared: &Shared, quit: &AtomicBool) -> i32 {
     sh.stop.store(true, Ordering::Relaxed);
     sh.fresh.notify_all();
     guard.0 = false;
+    if let Some(s) = &session {
+        s.stop();
+    }
     let pending = helper::down_async();
     for t in threads {
         let _ = t.join();
+    }
+    if let Some(s) = session {
+        s.join();
     }
     drop(hidraw);
     pending.wait();
@@ -470,7 +504,7 @@ fn setup_function(
     }
     ep0.write_all(&ffs::strings())
         .map_err(|e| fail("USB strings", e))?;
-    let udc = helper::bind()?;
+    let udc = helper::bind()?.udc;
     let ep = OpenOptions::new()
         .write(true)
         .open(dir.join(format!("ep{}", ctrl_idx + 1)))

@@ -104,11 +104,10 @@ pub fn install(no_steam: bool) -> i32 {
         println!("2. Skipping Steam library entry (--no-steam).");
     } else {
         println!("2. Adding to your Steam library:");
-        println!("   \"DeckJack\"          - PC sees the Deck's own controller (recommended)");
-        println!("   \"DeckJack Generic\"  - PC sees a plain gamepad (fallback)");
+        println!("   \"DeckJack\" - opens a menu: controller type, second screen, USB speed");
         with_steam_closed(|d| {
             steam::add_shortcuts(d, Path::new(gadget::INSTALLED_BIN))
-                .map(|added| format!("added {} entries for account {}", added.len(), account(d)))
+                .map(|added| format!("added for account {} ({} entry)", account(d), added.len()))
         });
     }
 
@@ -136,7 +135,7 @@ pub fn uninstall() -> i32 {
         eprintln!("Run `deckjack uninstall` as your normal user.");
         return 1;
     }
-    println!("Removing the Steam library entries:");
+    println!("Removing the Steam library entry:");
     with_steam_closed(|d| {
         steam::remove_shortcuts(d, Path::new(gadget::INSTALLED_BIN))
             .map(|n| format!("account {}: removed {n}", account(d)))

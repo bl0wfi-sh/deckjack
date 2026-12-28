@@ -27,6 +27,10 @@ const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 const PCI_DRIVERS: &str = "/sys/bus/pci/drivers";
 const HID_FUNCTION: &str = "hid.usb0";
 const FFS_FUNCTION: &str = "ffs.deckjack";
+const TOUCH_FUNCTION: &str = "ffs.djtouch";
+const GUD_FUNCTION: &str = "ffs.djgud";
+pub const TOUCH_MOUNT: &str = "/run/deckjack/touch";
+pub const GUD_MOUNT: &str = "/run/deckjack/gud";
 
 /// The Deck's USB-C controller (AMD Van Gogh dwc3). With DRD enabled in the
 /// BIOS it is sometimes claimed by xhci_hcd (host only) instead of dwc3-pci.
@@ -35,6 +39,8 @@ const DWC3_PCI_ID: (u32, u32) = (0x1022, 0x163a);
 /// pid.codes test VID/PID for generic mode. Fine for personal use.
 pub const VENDOR_ID: u16 = 0x1209;
 pub const PRODUCT_ID: u16 = 0x0001;
+/// pid.codes PID reserved for GUD displays; the Linux driver binds to it.
+pub const GUD_PRODUCT_ID: u16 = 0x4fb3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -302,12 +308,58 @@ fn chown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::chown(p, Some(uid), Some(gid))
 }
 
+/// Optional extras on top of the controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpOpts {
+    /// Second screen: a GUD display and a touchscreen (both FunctionFS,
+    /// served by `run`).
+    pub screen: bool,
+    /// Allow USB 3 (SuperSpeed). Off by default: USB 2 is plenty for the
+    /// controller and far more tolerant of cables.
+    pub usb3: bool,
+}
+
+impl UpOpts {
+    /// Helper-protocol words, e.g. ["screen", "usb3"].
+    pub fn words(&self) -> Vec<&'static str> {
+        let mut w = Vec::new();
+        if self.screen {
+            w.push("screen");
+        }
+        if self.usb3 {
+            w.push("usb3");
+        }
+        w
+    }
+
+    /// Strict parser for the helper: each known word at most once.
+    pub fn parse(words: &[&str]) -> Option<UpOpts> {
+        let mut o = UpOpts::default();
+        for w in words {
+            let flag = match *w {
+                "screen" => &mut o.screen,
+                "usb3" => &mut o.usb3,
+                _ => return None,
+            };
+            if *flag {
+                return None;
+            }
+            *flag = true;
+        }
+        Some(o)
+    }
+}
+
 pub struct UpResult {
-    /// Generic mode: /dev/hidgN, already bound to the UDC.
+    /// Generic mode without extras: /dev/hidgN, already bound to the UDC.
     pub hidg: Option<PathBuf>,
-    /// Clone mode: FunctionFS mount point; `run` writes descriptors, then
-    /// asks for `bind`.
+    /// Clone mode: FunctionFS mount point for the controller.
     pub ffs: Option<PathBuf>,
+    /// Screen: FunctionFS mount points for the touchscreen and the display.
+    pub touch: Option<PathBuf>,
+    pub gud: Option<PathBuf>,
+    /// Set when already bound. Otherwise `run` writes the FunctionFS
+    /// descriptors and then asks for `bind`.
     pub udc: Option<String>,
 }
 
@@ -318,8 +370,18 @@ fn no_udc() -> io::Error {
     )
 }
 
-/// Bring the gadget up. `uid`/`gid` get access to the device node / mount.
-pub fn up(mode: Mode, uid: u32, gid: u32) -> io::Result<UpResult> {
+/// Create a FunctionFS function, link it into the config and mount it.
+fn add_ffs(g: &Path, function: &str, mnt: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let f = g.join("functions").join(function);
+    fs::create_dir(&f)?;
+    std::os::unix::fs::symlink(&f, g.join("configs/c.1").join(function))?;
+    fs::create_dir_all(mnt)?;
+    fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o755))?;
+    mount_ffs(function.trim_start_matches("ffs."), mnt, uid, gid)
+}
+
+/// Bring the gadget up. `uid`/`gid` get access to the device node / mounts.
+pub fn up(mode: Mode, opts: UpOpts, uid: u32, gid: u32) -> io::Result<UpResult> {
     down(); // idempotent: clear leftovers from a crash
     prepare_port()?;
     if udcs().is_empty() {
@@ -337,11 +399,37 @@ pub fn up(mode: Mode, uid: u32, gid: u32) -> io::Result<UpResult> {
     write_str(c.join("MaxPower"), "100")?;
     // The Deck has its own battery: report self-powered.
     let _ = write_str(c.join("bmAttributes"), "0xc0");
+    // USB 2 unless asked: the controller needs very little bandwidth, and
+    // marginal cables fail at USB 3 speeds with periodic disconnects.
+    let _ = write_str(
+        g.join("max_speed"),
+        if opts.usb3 {
+            "super-speed"
+        } else {
+            "high-speed"
+        },
+    );
 
+    let mut r = UpResult {
+        hidg: None,
+        ffs: None,
+        touch: None,
+        gud: None,
+        udc: None,
+    };
+    // Functions are numbered in link order: the controller's interfaces
+    // come first, exactly where the PC's Steam expects them.
     match mode {
         Mode::Generic => {
+            // The Linux GUD display driver only binds to a few IDs; pid.codes
+            // 1209:4fb3 is the one set aside for GUD displays.
+            let pid = if opts.screen {
+                GUD_PRODUCT_ID
+            } else {
+                PRODUCT_ID
+            };
             write_str(g.join("idVendor"), &format!("0x{VENDOR_ID:04x}"))?;
-            write_str(g.join("idProduct"), &format!("0x{PRODUCT_ID:04x}"))?;
+            write_str(g.join("idProduct"), &format!("0x{pid:04x}"))?;
             write_str(g.join("bcdDevice"), "0x0100")?;
             write_str(s.join("manufacturer"), "deckjack")?;
             write_str(s.join("product"), "DeckJack Gamepad")?;
@@ -356,16 +444,6 @@ pub fn up(mode: Mode, uid: u32, gid: u32) -> io::Result<UpResult> {
             fs::write(f.join("report_desc"), REPORT_DESCRIPTOR)?;
             let _ = fs::write(f.join("no_out_endpoint"), "1");
             std::os::unix::fs::symlink(&f, c.join(HID_FUNCTION))?;
-
-            let udc = bind()?;
-            let hidg = hidg_node(&f)?;
-            chown(&hidg, uid, gid)?;
-            fs::set_permissions(&hidg, fs::Permissions::from_mode(0o600))?;
-            Ok(UpResult {
-                hidg: Some(hidg),
-                ffs: None,
-                udc: Some(udc),
-            })
         }
         Mode::Clone => {
             let id = deck::find().unwrap_or_else(deck::default_identity);
@@ -381,32 +459,31 @@ pub fn up(mode: Mode, uid: u32, gid: u32) -> io::Result<UpResult> {
                 c.join("strings/0x409/configuration"),
                 "Steam Deck Controller",
             )?;
-            // The real controller is a full-speed USB 2.0 device; don't
-            // negotiate SuperSpeed.
-            let _ = write_str(g.join("max_speed"), "high-speed");
-
-            let f = g.join("functions").join(FFS_FUNCTION);
-            fs::create_dir(&f)?;
-            std::os::unix::fs::symlink(&f, c.join(FFS_FUNCTION))?;
             let mnt = Path::new(FFS_MOUNT);
-            fs::create_dir_all(mnt)?;
-            fs::set_permissions(STATE_DIR, fs::Permissions::from_mode(0o755))?;
-            mount_ffs(mnt, uid, gid)?;
-            Ok(UpResult {
-                hidg: None,
-                ffs: Some(mnt.to_path_buf()),
-                udc: None,
-            })
+            add_ffs(g, FFS_FUNCTION, mnt, uid, gid)?;
+            r.ffs = Some(mnt.to_path_buf());
         }
     }
+    if opts.screen {
+        add_ffs(g, TOUCH_FUNCTION, Path::new(TOUCH_MOUNT), uid, gid)?;
+        add_ffs(g, GUD_FUNCTION, Path::new(GUD_MOUNT), uid, gid)?;
+        r.touch = Some(TOUCH_MOUNT.into());
+        r.gud = Some(GUD_MOUNT.into());
+    }
+    if mode == Mode::Generic && !opts.screen {
+        let b = bind(uid, gid)?;
+        r.udc = Some(b.udc);
+        r.hidg = b.hidg;
+    }
+    Ok(r)
 }
 
 fn cstr(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(s).expect("no NUL in path")
 }
 
-fn mount_ffs(mnt: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let src = cstr(FFS_FUNCTION.trim_start_matches("ffs."));
+fn mount_ffs(instance: &str, mnt: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let src = cstr(instance);
     let target = cstr(&mnt.to_string_lossy());
     let fstype = cstr("functionfs");
     let opts = cstr(&format!(
@@ -431,13 +508,29 @@ fn mount_ffs(mnt: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Attach the gadget to the port. For clone mode this must come after `run`
-/// has written the FunctionFS descriptors.
-pub fn bind() -> io::Result<String> {
+pub struct Bound {
+    pub udc: String,
+    /// Generic mode: the gamepad's /dev/hidgN, owned by the user.
+    pub hidg: Option<PathBuf>,
+}
+
+/// Attach the gadget to the port. FunctionFS descriptors must already be
+/// written (`run` does that between `up` and `bind`).
+pub fn bind(uid: u32, gid: u32) -> io::Result<Bound> {
     let udc = udcs().into_iter().next().ok_or_else(no_udc)?;
     write_str(Path::new(GADGET_DIR).join("UDC"), &udc)?;
     crate::log!("gadget bound to {udc}");
-    Ok(udc)
+    let f = Path::new(GADGET_DIR).join("functions").join(HID_FUNCTION);
+    let hidg = if f.exists() {
+        // f_hid creates /dev/hidgN when the gadget binds.
+        let hidg = hidg_node(&f)?;
+        chown(&hidg, uid, gid)?;
+        fs::set_permissions(&hidg, fs::Permissions::from_mode(0o600))?;
+        Some(hidg)
+    } else {
+        None
+    };
+    Ok(Bound { udc, hidg })
 }
 
 fn retry_remove(f: impl Fn() -> io::Result<()>, what: &str) {
@@ -456,23 +549,27 @@ fn retry_remove(f: impl Fn() -> io::Result<()>, what: &str) {
     }
 }
 
+const FUNCTIONS: [&str; 4] = [HID_FUNCTION, FFS_FUNCTION, TOUCH_FUNCTION, GUD_FUNCTION];
+
 /// Tear everything down. Never fails; logs what it could not undo.
 pub fn down() {
     let g = Path::new(GADGET_DIR);
     if g.exists() {
         let _ = fs::write(g.join("UDC"), "\n");
-        for f in [HID_FUNCTION, FFS_FUNCTION] {
+        for f in FUNCTIONS {
             retry_remove(|| fs::remove_file(g.join("configs/c.1").join(f)), f);
         }
     }
-    if Path::new(FFS_MOUNT).exists() {
-        let target = cstr(FFS_MOUNT);
-        // SAFETY: valid NUL-terminated path.
-        unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
-        let _ = fs::remove_dir(FFS_MOUNT);
+    for m in [FFS_MOUNT, TOUCH_MOUNT, GUD_MOUNT] {
+        if Path::new(m).exists() {
+            let target = cstr(m);
+            // SAFETY: valid NUL-terminated path.
+            unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+            let _ = fs::remove_dir(m);
+        }
     }
     if g.exists() {
-        for f in [HID_FUNCTION, FFS_FUNCTION] {
+        for f in FUNCTIONS {
             retry_remove(|| fs::remove_dir(g.join("functions").join(f)), f);
         }
         for d in [

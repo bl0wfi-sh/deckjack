@@ -130,6 +130,10 @@ impl Canvas {
     }
 
     /// Bytes in X11 ZPixmap order for a 24/32-bit little-endian visual.
+    pub fn clear(&mut self, c: Rgb) {
+        self.px.fill(c);
+    }
+
     pub fn bgrx_rows(&self, y0: i32, rows: i32) -> Vec<u8> {
         let start = (y0 * self.w) as usize;
         let end = ((y0 + rows) * self.w) as usize;
